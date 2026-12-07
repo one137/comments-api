@@ -163,10 +163,10 @@ const addCommentHandler = async (req, res) => {
         return res.status(503).json({ error: "Service unavailable" })
     }
 
-    const { author, message, contact, timestamp } = req.body
+    const { author, message, email, timestamp } = req.body
 
-    // Spam checks
-    if (contact || !isValidSubmissionTime(timestamp)) {
+    // Spam checks (email is a honeypot: the frontend hides that field, so only bots fill it)
+    if (email || !isValidSubmissionTime(timestamp)) {
         log('warn', 'POST /comments rejected: spam check failed')
         return res.status(400).json({ error: "Invalid submission" })
     }
