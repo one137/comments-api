@@ -35,7 +35,7 @@ const config = {
 
     // AI moderation (moderation.js). Without OLLAMA_URL, every new comment is held for review.
     ollamaUrl: process.env.OLLAMA_URL,
-    ollamaModel: process.env.OLLAMA_MODEL || "qwen3:8b",
+    ollamaModel: process.env.OLLAMA_MODEL || "qwen3.5:4b",
     ollamaTimeout: parseInt(process.env.OLLAMA_TIMEOUT_MS, 10) || 20000,
 }
 
@@ -223,14 +223,14 @@ const addCommentHandler = async (req, res) => {
         return res.status(500).json({ error: "Failed to add entry" })
     }
 
-    // Publish it only on a LOW score: MID, HIGH and any failure leave it pending, for review.
-    // Statuses: pending -> approved (by the AI or by hand) or rejected (by hand).
+    // Publish it on a LOW or MID score (MID gets flagged below); HIGH and any failure leave it
+    // pending, for review. Statuses: pending -> approved (by the AI or by hand) or rejected (by hand).
     const moderation = await rateComment(
         { author: sanitizedAuthor, message: displayedMessage },
         { url: config.ollamaUrl, model: config.ollamaModel, timeoutMs: config.ollamaTimeout })
     let status = "pending"
     try {
-        const newStatus = moderation.score === "LOW" ? "approved" : "pending"
+        const newStatus = ["LOW", "MID"].includes(moderation.score) ? "approved" : "pending"
         await comments.updateOne({ _id: insertedId }, { $set: { status: newStatus, moderation } })
         status = newStatus
     } catch (error) {
@@ -238,13 +238,17 @@ const addCommentHandler = async (req, res) => {
     }
 
     const published = status === "approved"
+    const flagged = published && moderation.score === "MID"
     const setStatus = (s) => `db.getSiblingDB("${config.dbName}").getCollection("${config.collectionName}")`
         + `.updateOne({_id: ObjectId("${insertedId}")}, {$set: {status: "${s}"}})`
     // Trusted lines first: the commands precede any text a visitor or the model wrote (the reason),
     // so the first commands are always the real ones, and truncation only ever cuts the end
-    log(published ? 'info' : 'warn',
-        `New comment on https://one137.dev/${pageName}: ${published ? "published" : "HELD for review"}`,
-        ...(published ? [] : [`mongosh, to publish it:\n${setStatus("approved")}\nor to dismiss it:\n${setStatus("rejected")}`]),
+    const commands = !published ? [`mongosh, to publish it:\n${setStatus("approved")}\nor to dismiss it:\n${setStatus("rejected")}`]
+        : flagged ? [`mongosh, to unpublish it:\n${setStatus("rejected")}`]
+        : []
+    log(published && !flagged ? 'info' : 'warn',
+        `New comment on https://one137.dev/${pageName}: ${!published ? "HELD for review" : flagged ? "published, FLAGGED" : "published"}`,
+        ...commands,
         `${moderation.score} (${moderation.model}, ${moderation.ms} ms): ${moderation.reason}`,
         `author: ${sanitizedAuthor}\nmessage:\n${sanitizedMessage}`)
 

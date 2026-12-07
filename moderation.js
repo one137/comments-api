@@ -21,7 +21,10 @@ Each comment comes as JSON holding the author's name and the message, as display
 
 Evaluate the comment carefully on all these points, then give:
 - reason: a brief explanation, in one sentence
-- score: LOW (not problematic), MID (minor or uncertain issue) or HIGH (clearly problematic)`
+- score:
+  - HIGH if it likely falls under any of points 1 to 7 or 10, even if you are not certain: it will be held until a human reviews it
+  - MID if its only issues fall under points 8 or 9: it will be published, and flagged to a human
+  - LOW if it is not problematic: it will be published`
 
 const FORMAT = {
     type: "object",
@@ -34,7 +37,7 @@ const FORMAT = {
 
 /**
  * Rate a comment with an Ollama model. Never throws: a failure (Ollama unset, down, too slow, or
- * an unexpected answer) is returned as score "ERROR", which the caller treats like MID and HIGH.
+ * an unexpected answer) is returned as score "ERROR", which the caller treats like HIGH.
  * @param {{author: string, message: string}} comment - The comment as readers will see it (plain text)
  * @param {{url: string, model: string, timeoutMs: number}} ollama
  * @returns {Promise<{score: "LOW"|"MID"|"HIGH"|"ERROR", reason: string, model: string, ms: number, at: Date}>}
