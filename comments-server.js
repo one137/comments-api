@@ -178,9 +178,11 @@ const addCommentHandler = async (req, res) => {
     }
 
     // Input validation
-    if (!pageName) {
-        log('warn', "POST /comments rejected: missing pageName parameter")
-        return res.status(400).json({ error: "pageName is required" })
+    // pageName is the URL's last path segment, which browsers percent-encode: printable ASCII only.
+    // Anything else (e.g. newlines) could forge lines of the Telegram notice below.
+    if (typeof pageName !== "string" || !/^[!-~]{1,200}$/.test(pageName)) {
+        log('warn', "POST /comments rejected: missing or invalid pageName parameter")
+        return res.status(400).json({ error: "Invalid pageName" })
     }
     if (!isValidInput(author, config.maxAuthorLength) || !isValidInput(message, config.maxMessageLength)) {
         log('warn', 'POST /comments rejected: invalid input length')
@@ -196,6 +198,12 @@ const addCommentHandler = async (req, res) => {
         ALLOWED_TAGS: ["p", "br", "em", "code", "pre", "ul", "ol", "li", "blockquote"],
         ALLOWED_ATTR: []
     })
+
+    // Rate the text readers will see rather than the markdown: character references (&#105;...)
+    // and stripped markup would otherwise read differently to the model than on the page
+    const rendered = window.document.createElement("div")
+    rendered.innerHTML = cleanHtml
+    const displayedMessage = rendered.textContent
 
     // Store the comment unpublished first, so that it is kept whatever happens during moderation
     const comments = client.db(config.dbName).collection(config.collectionName)
@@ -218,7 +226,7 @@ const addCommentHandler = async (req, res) => {
     // Publish it only on a LOW score: MID, HIGH and any failure leave it pending, for review.
     // Statuses: pending -> approved (by the AI or by hand) or rejected (by hand).
     const moderation = await rateComment(
-        { author: sanitizedAuthor, message: sanitizedMessage },
+        { author: sanitizedAuthor, message: displayedMessage },
         { url: config.ollamaUrl, model: config.ollamaModel, timeoutMs: config.ollamaTimeout })
     let status = "pending"
     try {
@@ -232,10 +240,12 @@ const addCommentHandler = async (req, res) => {
     const published = status === "approved"
     const setStatus = (s) => `db.getSiblingDB("${config.dbName}").getCollection("${config.collectionName}")`
         + `.updateOne({_id: ObjectId("${insertedId}")}, {$set: {status: "${s}"}})`
+    // Trusted lines first: the commands precede any text a visitor or the model wrote (the reason),
+    // so the first commands are always the real ones, and truncation only ever cuts the end
     log(published ? 'info' : 'warn',
         `New comment on https://one137.dev/${pageName}: ${published ? "published" : "HELD for review"}`,
-        `${moderation.score} (${moderation.model}, ${moderation.ms} ms): ${moderation.reason}`,
         ...(published ? [] : [`mongosh, to publish it:\n${setStatus("approved")}\nor to dismiss it:\n${setStatus("rejected")}`]),
+        `${moderation.score} (${moderation.model}, ${moderation.ms} ms): ${moderation.reason}`,
         `author: ${sanitizedAuthor}\nmessage:\n${sanitizedMessage}`)
 
     res.status(201).json({ status })
