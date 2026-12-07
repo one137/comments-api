@@ -6,6 +6,7 @@ import rateLimit from "express-rate-limit"
 import { JSDOM } from "jsdom"
 import { marked } from "marked"
 import { MongoClient } from "mongodb"
+import { rateComment } from "./moderation.js"
 
 const config = {
     mongoUri: process.env.MONGODB_URI,
@@ -31,6 +32,11 @@ const config = {
     // Telegram logging:
     telegramToken: process.env.TELEGRAM_TOKEN,
     telegramChatId: process.env.TELEGRAM_CHAT_ID,
+
+    // AI moderation (moderation.js). Without OLLAMA_URL, every new comment is held for review.
+    ollamaUrl: process.env.OLLAMA_URL,
+    ollamaModel: process.env.OLLAMA_MODEL || "qwen3:8b",
+    ollamaTimeout: parseInt(process.env.OLLAMA_TIMEOUT_MS, 10) || 20000,
 }
 
 const app = express()
@@ -53,7 +59,7 @@ async function sendTelegram(text) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         chat_id: config.telegramChatId,
-        text,
+        text: text.length > 4096 ? text.slice(0, 4095) + "…" : text, // Telegram's limit
       })
     })
   } catch (err) {
@@ -142,7 +148,7 @@ const getCommentsHandler = async (req, res) => {
         const comments = await client
             .db(config.dbName)
             .collection(config.collectionName)
-            .find({ pageName })
+            .find({ pageName, status: "approved" })
             .project({ author: 1, message: 1, timestamp: 1 })
             .sort({ timestamp: -1 })
             .limit(config.maxComments)
@@ -184,8 +190,6 @@ const addCommentHandler = async (req, res) => {
     const sanitizedAuthor = author.trim()
     const sanitizedMessage = message.trim()
 
-    log('info', `New comment posted to https://one137.dev/${pageName}.\nauthor: ${sanitizedAuthor}\nmessage:\n${sanitizedMessage}`)
-
     // Convert markdown to HTML and sanitize
     const renderedMarkdown = marked.parse(sanitizedMessage)
     const cleanHtml = DOMPurify.sanitize(renderedMarkdown, {
@@ -193,23 +197,48 @@ const addCommentHandler = async (req, res) => {
         ALLOWED_ATTR: []
     })
 
+    // Store the comment unpublished first, so that it is kept whatever happens during moderation
+    const comments = client.db(config.dbName).collection(config.collectionName)
+    let insertedId
     try {
-        const result = await client
-            .db(config.dbName)
-            .collection(config.collectionName)
-            .insertOne({
-                pageName,
-                author: sanitizedAuthor,
-                message: cleanHtml,
-                timestamp: new Date(),
-                clientIp: getClientIp(req),
-                clientUserAgent: req.headers['user-agent'],
-            })
-        res.sendStatus(201)
+        ({ insertedId } = await comments.insertOne({
+            pageName,
+            author: sanitizedAuthor,
+            message: cleanHtml,
+            timestamp: new Date(),
+            clientIp: getClientIp(req),
+            clientUserAgent: req.headers['user-agent'],
+            status: "pending",
+        }))
     } catch (error) {
         log('error', 'POST /comments error:', error)
-        res.status(500).json({ error: "Failed to add entry" })
+        return res.status(500).json({ error: "Failed to add entry" })
     }
+
+    // Publish it only on a LOW score: MID, HIGH and any failure leave it pending, for review.
+    // Statuses: pending -> approved (by the AI or by hand) or rejected (by hand).
+    const moderation = await rateComment(
+        { author: sanitizedAuthor, message: sanitizedMessage },
+        { url: config.ollamaUrl, model: config.ollamaModel, timeoutMs: config.ollamaTimeout })
+    let status = "pending"
+    try {
+        const newStatus = moderation.score === "LOW" ? "approved" : "pending"
+        await comments.updateOne({ _id: insertedId }, { $set: { status: newStatus, moderation } })
+        status = newStatus
+    } catch (error) {
+        log('error', 'POST /comments: could not save the moderation result:', error)
+    }
+
+    const published = status === "approved"
+    const setStatus = (s) => `db.getSiblingDB("${config.dbName}").getCollection("${config.collectionName}")`
+        + `.updateOne({_id: ObjectId("${insertedId}")}, {$set: {status: "${s}"}})`
+    log(published ? 'info' : 'warn',
+        `New comment on https://one137.dev/${pageName}: ${published ? "published" : "HELD for review"}`,
+        `${moderation.score} (${moderation.model}, ${moderation.ms} ms): ${moderation.reason}`,
+        ...(published ? [] : [`mongosh, to publish it:\n${setStatus("approved")}\nor to dismiss it:\n${setStatus("rejected")}`]),
+        `author: ${sanitizedAuthor}\nmessage:\n${sanitizedMessage}`)
+
+    res.status(201).json({ status })
 }
 
 // Route creation with rate limiters
@@ -245,5 +274,6 @@ process.on("SIGINT", shutdown)
 // Start server
 
 await connect()
+if (!config.ollamaUrl) log('warn', "OLLAMA_URL is not set: every new comment will be held for review")
 app.listen(config.port, () => log('info', `Comments API listening on port ${config.port}`))
 
