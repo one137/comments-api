@@ -258,18 +258,16 @@ const addCommentHandler = async (req, res) => {
 
     const published = status === "approved"
     const flagged = published && moderation.score === "MID"
-    const setStatus = (s) => `db.getSiblingDB("${config.dbName}").getCollection("${config.collectionName}")`
-        + `.updateOne({_id: ObjectId("${insertedId}")}, {$set: {status: "${s}"}})`
-    // Trusted lines first: the commands precede any text a visitor or the model wrote (the reason),
-    // so the first commands are always the real ones, and truncation only ever cuts the end
-    const commands = !published ? [`mongosh, to publish it:\n${setStatus("approved")}\nor to dismiss it:\n${setStatus("rejected")}`]
-        : flagged ? [`mongosh, to unpublish it:\n${setStatus("rejected")}`]
-        : []
+    // The message and the reason are clipped so that the whole stays within Telegram's 4096
+    // characters: the command, the one paragraph no visitor or model wrote, then always arrives
+    // whole and last, below any look-alike a message might contain
+    const clip = (text, max) => text.length > max ? text.slice(0, max) + "…" : text
     log(published && !flagged ? 'info' : 'warn',
         `New comment on https://one137.dev/${pageName}: ${!published ? "HELD for review" : flagged ? "published, FLAGGED" : "published"}`,
-        ...commands,
-        `${moderation.score} (${moderation.model}, ${moderation.ms} ms): ${moderation.reason}`,
-        `author: ${sanitizedAuthor}\nmessage:\n${sanitizedMessage}`)
+        `author: ${sanitizedAuthor}\nmessage:\n${clip(sanitizedMessage, 3000)}`,
+        `${moderation.score} (${moderation.model}, ${moderation.ms} ms): ${clip(moderation.reason, 300)}`,
+        `Change status in mongosh: db.getSiblingDB("${config.dbName}").getCollection("${config.collectionName}")`
+            + `.updateOne({_id: ObjectId("${insertedId}")}, {$set: {status: "approved/rejected"}})`)
 
     res.status(201).json({ status })
 }
