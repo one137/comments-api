@@ -15,7 +15,7 @@ const config = {
     port: parseInt(process.env.PORT, 10) || 3000,
     dbName: process.env.MONGODB_DB || "one137-web",
     collectionName: process.env.MONGODB_COLLECTION || "comments",
-    allowedOriginRE: process.env.ALLOWED_ORIGIN_RE || "^https://one137\.dev$",
+    allowedOriginRE: process.env.ALLOWED_ORIGIN_RE || "^https://one137\\.dev$",
 
     // Read/write limits:
     rateLimitWindow: parseInt(process.env.RATE_LIMIT_WINDOW_MS, 10) || 5 * 60 * 1000,
@@ -78,6 +78,7 @@ async function log(level, ...args) {
 
 // Middleware setup
 
+app.disable("x-powered-by")
 app.set("trust proxy", process.env.PROXY_IP)
 app.use(express.json({ limit: "1kb" }))
 app.use(cors({ origin: new RegExp(config.allowedOriginRE) }))
@@ -125,6 +126,10 @@ const isValidSubmissionTime = (timestamp) => {
     const submissionTime = Date.now() - parseInt(timestamp)
     return !isNaN(submissionTime) && submissionTime >= config.minSubmitTime
 }
+// pageName is the URL's last path segment, which browsers percent-encode: printable ASCII only.
+// Anything else (e.g. newlines) could forge lines of the Telegram notice, and the query parser
+// turns ?pageName[$ne]=x into an object, which Mongo would read as an operator.
+const isValidPageName = (pageName) => typeof pageName === "string" && /^[!-~]{1,200}$/.test(pageName)
 
 // Route handlers
 
@@ -139,6 +144,10 @@ const getCommentsHandler = async (req, res) => {
     const pageName = req.query.pageName
     log('debug', `GET /comments for ${pageName} from ${getClientIp(req)}`)
 
+    if (!isValidPageName(pageName)) {
+        log('debug', "GET /comments rejected: missing or invalid pageName parameter")
+        return res.status(400).json({ error: "Invalid pageName" })
+    }
     if (!isConnected) {
         log('error', 'GET /comments failed: MongoDB not connected')
         return res.status(503).json({ error: "Service unavailable" })
@@ -171,21 +180,22 @@ const addCommentHandler = async (req, res) => {
 
     const { author, message, email, timestamp } = req.body
 
+    // Rejections are logged at debug level, i.e. not sent to Telegram: anyone can trigger them, as
+    // often as they like, and the alerts group would be flooded with them.
+
     // Spam checks (email is a honeypot: the frontend hides that field, so only bots fill it)
     if (email || !isValidSubmissionTime(timestamp)) {
-        log('warn', 'POST /comments rejected: spam check failed')
+        log('debug', 'POST /comments rejected: spam check failed')
         return res.status(400).json({ error: "Invalid submission" })
     }
 
     // Input validation
-    // pageName is the URL's last path segment, which browsers percent-encode: printable ASCII only.
-    // Anything else (e.g. newlines) could forge lines of the Telegram notice below.
-    if (typeof pageName !== "string" || !/^[!-~]{1,200}$/.test(pageName)) {
-        log('warn', "POST /comments rejected: missing or invalid pageName parameter")
+    if (!isValidPageName(pageName)) {
+        log('debug', "POST /comments rejected: missing or invalid pageName parameter")
         return res.status(400).json({ error: "Invalid pageName" })
     }
     if (!isValidInput(author, config.maxAuthorLength) || !isValidInput(message, config.maxMessageLength)) {
-        log('warn', 'POST /comments rejected: invalid input length')
+        log('debug', 'POST /comments rejected: invalid input length')
         return res.status(400).json({ error: "Invalid input" })
     }
 
@@ -257,10 +267,10 @@ const addCommentHandler = async (req, res) => {
 
 // Route creation with rate limiters
 
+// Failed requests count too: rejected submissions would otherwise go unlimited
 const createLimiter = (max) => rateLimit({
     windowMs: config.rateLimitWindow,
     max,
-    skipFailedRequests: true,
     keyGenerator: getClientIp,
     message: { error: "Too many requests, please try again later" }
 })
