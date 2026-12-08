@@ -8,9 +8,17 @@ import { marked } from "marked"
 import { MongoClient } from "mongodb"
 import { rateComment } from "./moderation.js"
 
+// Refuse to start without these. Without TRUSTED_PROXY_CIDR, every LAN client would share NPM's
+// address, and with it a single rate limit, with nothing to show for it but the odd 429.
+const missing = ["MONGODB_URI", "TRUSTED_PROXY_CIDR"].filter(name => !process.env[name])
+if (missing.length > 0) {
+    console.error(`Missing required env var(s): ${missing.join(", ")}`)
+    process.exit(1)
+}
+
 const config = {
     mongoUri: process.env.MONGODB_URI,
-    proxyIP: process.env.PROXY_IP,
+    trustedProxyCidr: process.env.TRUSTED_PROXY_CIDR,
 
     port: parseInt(process.env.PORT, 10) || 3000,
     dbName: process.env.MONGODB_DB || "one137-web",
@@ -79,8 +87,9 @@ async function log(level, ...args) {
 // Middleware setup
 
 app.disable("x-powered-by")
-app.set("trust proxy", process.env.PROXY_IP)
-app.use(express.json({ limit: "1kb" }))
+app.set("trust proxy", config.trustedProxyCidr)
+// maxMessageLength UTF-16 units take at most 3 bytes each in UTF-8, plus the other fields
+app.use(express.json({ limit: "16kb" }))
 app.use(cors({ origin: new RegExp(config.allowedOriginRE) }))
 
 // MongoDB setup

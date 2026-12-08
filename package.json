@@ -9,7 +9,6 @@
     "scripts": {
         "start": "node comments-server.js",
         "dev": "nodemon comments-server.js",
-        "install-and-start": "npm install && npm start",
         "stop": "pkill node"
     },
     "dependencies": {
@@ -20,7 +19,9 @@
         "express-rate-limit": "^7.1.5",
         "jsdom": "^22.1.0",
         "marked": "^11.1.0",
-        "mongodb": "^6.3.0",
+        "mongodb": "^6.3.0"
+    },
+    "devDependencies": {
         "nodemon": "^3.1.9"
     }
 }
