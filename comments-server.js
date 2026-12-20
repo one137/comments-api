@@ -6,6 +6,7 @@ import rateLimit from "express-rate-limit"
 import { JSDOM } from "jsdom"
 import { marked } from "marked"
 import { MongoClient } from "mongodb"
+import { isIPv6 } from "node:net"
 import { rateComment } from "./moderation.js"
 
 // Refuse to start without these. Without TRUSTED_PROXY_CIDR, every LAN client would share NPM's
@@ -29,6 +30,10 @@ const config = {
     rateLimitWindow: parseInt(process.env.RATE_LIMIT_WINDOW_MS, 10) || 5 * 60 * 1000,
     writeRateLimit: parseInt(process.env.WRITE_RATE_LIMIT, 10) || 5,
     readRateLimit: parseInt(process.env.READ_RATE_LIMIT, 10) || 60,
+    // New comments from all clients together: each costs an Ollama run and a Telegram message, and
+    // an attacker with enough addresses gets past any per-client limit
+    globalRateLimitWindow: parseInt(process.env.GLOBAL_RATE_LIMIT_WINDOW_MS, 10) || 60 * 60 * 1000,
+    globalWriteRateLimit: parseInt(process.env.GLOBAL_WRITE_RATE_LIMIT, 10) || 30,
     maxComments: parseInt(process.env.MAX_COMMENTS, 10) || 100,
 
     // These 3 values should be identical on the frontend:
@@ -143,6 +148,19 @@ const isValidPageName = (pageName) => typeof pageName === "string" && /^[!-~]{1,
 // Route handlers
 
 const getClientIp = (req) => req.headers['cf-connecting-ip'] ?? req.ip
+
+// Rate limits count an IPv6 client by its /56, the block an ISP usually hands a single customer:
+// counted by address, any host with a /64 would be billions of clients, each with its own limit.
+// express-rate-limit v8 does this itself: on upgrading, use its ipKeyGenerator(ip) instead.
+const rateLimitKey = (req) => {
+    const ip = getClientIp(req)
+    if (!isIPv6(ip) || ip.includes(".")) return ip // IPv4, or IPv4-mapped: a single host already
+    const [head, tail] = ip.toLowerCase().split("::")
+    const left = head ? head.split(":") : []
+    const right = tail ? tail.split(":") : []
+    const groups = tail === undefined ? left : [...left, ...Array(8 - left.length - right.length).fill("0"), ...right]
+    return groups.map(group => group.padStart(4, "0")).join("").slice(0, 56 / 4) + "::/56"
+}
 
 const healthCheckHandler = (req, res) => {
     log('debug', `GET /health from ${getClientIp(req)}`)
@@ -274,20 +292,30 @@ const addCommentHandler = async (req, res) => {
 
 // Route creation with rate limiters
 
-// Failed requests count too: rejected submissions would otherwise go unlimited
+// Per client. Failed requests count too: rejected submissions would otherwise go unlimited
 const createLimiter = (max) => rateLimit({
     windowMs: config.rateLimitWindow,
     max,
-    keyGenerator: getClientIp,
+    keyGenerator: rateLimitKey,
     message: { error: "Too many requests, please try again later" }
 })
 
 const writeLimiter = createLimiter(config.writeRateLimit)
 const readLimiter = createLimiter(config.readRateLimit)
 
+// All clients together, after the per-client limit. Only stored comments count (201): a bot failing
+// the spam checks would otherwise use up everyone's quota.
+const globalWriteLimiter = rateLimit({
+    windowMs: config.globalRateLimitWindow,
+    max: config.globalWriteRateLimit,
+    keyGenerator: () => "all",
+    skipFailedRequests: true,
+    message: { error: "Too many comments right now, please try again later" }
+})
+
 app.get("/comments-api/health", readLimiter, healthCheckHandler)
 app.get("/comments-api/comments", readLimiter, getCommentsHandler)
-app.post("/comments-api/comments", writeLimiter, addCommentHandler)
+app.post("/comments-api/comments", writeLimiter, globalWriteLimiter, addCommentHandler)
 
 // Graceful shutdown
 
