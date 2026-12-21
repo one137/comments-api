@@ -147,6 +147,7 @@ const isValidPageName = (pageName) => typeof pageName === "string" && /^[!-~]{1,
 
 // Route handlers
 
+// NPM passes CF-Connecting-IP on only from cloudflared, else req.ip is the peer NPM saw
 const getClientIp = (req) => req.headers['cf-connecting-ip'] ?? req.ip
 
 // Rate limits count an IPv6 client by its /56, the block an ISP usually hands a single customer:
