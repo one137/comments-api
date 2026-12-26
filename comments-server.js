@@ -314,9 +314,12 @@ const globalWriteLimiter = rateLimit({
     message: { error: "Too many comments right now, please try again later" }
 })
 
+// Express 4 ignores an async handler's rejection, and Node exits on it: turn it into a 500 instead
+const safe = (handler) => (req, res, next) => handler(req, res).catch(next)
+
 app.get("/comments-api/health", readLimiter, healthCheckHandler)
-app.get("/comments-api/comments", readLimiter, getCommentsHandler)
-app.post("/comments-api/comments", writeLimiter, globalWriteLimiter, addCommentHandler)
+app.get("/comments-api/comments", readLimiter, safe(getCommentsHandler))
+app.post("/comments-api/comments", writeLimiter, globalWriteLimiter, safe(addCommentHandler))
 
 // Graceful shutdown
 
